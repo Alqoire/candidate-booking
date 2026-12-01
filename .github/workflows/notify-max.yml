@@ -15,7 +15,6 @@ on:
           - reminder_2h
           - reminder_group
           - daily_plan
-          - task_move
         default: new_candidate
 
       full_name:
@@ -54,7 +53,7 @@ on:
         type: string
 
       reason:
-        description: "Причина изменения; для плана/перемещения CRM передаёт сюда Chat ID"
+        description: "Причина изменения"
         required: false
         type: string
 
@@ -109,26 +108,19 @@ jobs:
           source = os.environ.get("SOURCE", "")
           comment = os.environ.get("COMMENT", "")
           site_name = os.environ.get("SITE_NAME", "") or "Не указан"
-          # For plan/move events, the CRM puts the selected Chat ID in the
-          # existing optional `reason` input. Other event types keep using the
-          # legacy MAX_CHAT_ID secret. This preserves GitHub's 10-input limit.
-          reason_input = os.environ.get("REASON", "").strip()
-          chat_id = (reason_input if event in ("daily_plan", "task_move") else "") or os.environ.get("MAX_CHAT_ID", "")
-          chat_id = chat_id.strip()
-
-          if not chat_id:
-              raise ValueError("Не задан Chat ID: укажи chat_id или настрой секрет MAX_CHAT_ID")
+          target_chat_id = os.environ.get("MAX_CHAT_ID", "").strip()
 
           if event == "daily_plan":
+              # For daily plans, the selected group Chat ID is passed in the existing
+              # `phone` workflow input. Candidate notifications continue using the secret.
+              target_chat_id = phone.strip()
               text = comment.strip()
+              if not target_chat_id:
+                  raise ValueError("Для плана не передан Chat ID выбранной группы.")
               if not text:
-                  raise ValueError("План работ пустой — сообщение не отправляется")
-
-          elif event == "task_move":
-              text = comment.strip()
-              if not text:
-                  raise ValueError("Сообщение о перемещении пустое")
-
+                  raise ValueError("Пустой план нельзя отправлять в MAX.")
+              if len(text) > 3500:
+                  raise ValueError("Текст плана превышает 3500 символов.")
           elif event == "new_candidate":
               text = (
                   "🆕 НОВЫЙ КАНДИДАТ\n\n"
@@ -193,8 +185,7 @@ jobs:
               "new_candidate",
               "reminder_2h",
               "reminder_group",
-              "daily_plan",
-              "task_move"
+              "daily_plan"
           ):
               text += f"\nИсточник: {source}"
 
@@ -202,8 +193,7 @@ jobs:
               "new_candidate",
               "reminder_2h",
               "reminder_group",
-              "daily_plan",
-              "task_move"
+              "daily_plan"
           ):
               text += f"\nКомментарий: {comment}"
 
@@ -211,9 +201,12 @@ jobs:
               cafile="russiantrustedca.pem"
           )
 
+          if not target_chat_id:
+              raise ValueError("MAX_CHAT_ID не задан.")
+
           url = (
               "https://platform-api2.max.ru/messages?chat_id="
-              + quote(chat_id, safe="")
+              + quote(target_chat_id, safe="")
           )
 
           headers = {
@@ -258,10 +251,11 @@ jobs:
               ) as response:
                   return response.status
 
-          if event in ("daily_plan", "task_move"):
+          if event == "daily_plan":
+              # Plan messages are intentionally plain text, without a Mini App button.
               status = send_message({"text": text})
               print("MAX ответил, HTTP:", status)
-              print("Отправлено обычное текстовое сообщение без кнопки.")
+              print("План работ отправлен в выбранную группу обычным текстом.")
           else:
               message_with_button = {
                   "text": text,
@@ -291,6 +285,6 @@ jobs:
                   print("Уведомление отправлено без кнопки.")
 
           print("Тип события:", event)
-          print("Получатель chat_id:", chat_id)
-          print("ФИО:", name)
+          if event != "daily_plan":
+              print("ФИО:", name)
           PY
