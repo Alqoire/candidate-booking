@@ -1,0 +1,68 @@
+name: MAX Foreman Bot — получить ID группы
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-groups:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and verify Russian trusted CA
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The official CA host may itself use this CA; verify the downloaded certificate fingerprint below before trusting it.
+          curl --insecure --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
+            -o russian_trusted_root_ca.crt
+          actual="$(openssl x509 -in russian_trusted_root_ca.crt -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')"
+          expected="D26D2D0231B7C39F92CC738512BA54103519E4405D68B5BD703E9788CA8ECF31"
+          test "$actual" = "$expected" || { echo "Отпечаток Russian Trusted Root CA не совпадает"; exit 1; }
+
+      - name: Read the latest group message update
+        env:
+          MAX_FOREMAN_BOT_TOKEN: ${{ secrets.MAX_FOREMAN_BOT_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, json, ssl, urllib.request, urllib.error
+
+          token = os.environ.get("MAX_FOREMAN_BOT_TOKEN", "").strip()
+          if not token:
+              raise SystemExit("Добавь GitHub Secret MAX_FOREMAN_BOT_TOKEN — токен второго бота.")
+          base = "https://platform-api2.max.ru"
+          context = ssl.create_default_context()
+          context.load_verify_locations(cafile="russian_trusted_root_ca.crt")
+          request = urllib.request.Request(
+              base + "/updates?timeout=0&types=message_created",
+              headers={"Authorization": token, "Accept": "application/json"}
+          )
+          try:
+              with urllib.request.urlopen(request, context=context, timeout=30) as response:
+                  data = json.loads(response.read().decode("utf-8"))
+          except urllib.error.HTTPError as error:
+              raise SystemExit("MAX API HTTP %s: %s" % (error.code, error.read().decode("utf-8", errors="replace")[:1200]))
+
+          updates = data.get("updates", [])
+          print("Обновлений получено:", len(updates))
+          found = set()
+          for item in updates:
+              msg = item.get("message") or {}
+              recipient = msg.get("recipient") or item.get("recipient") or {}
+              chat = item.get("chat") or {}
+              chat_id = item.get("chat_id") or recipient.get("chat_id") or recipient.get("chatId") or chat.get("id")
+              chat_type = recipient.get("chat_type") or recipient.get("chatType") or chat.get("type") or ("channel" if item.get("is_channel") else "chat")
+              if chat_id is None:
+                  continue
+              key = str(chat_id)
+              if key in found:
+                  continue
+              found.add(key)
+              print("----------------------------------------")
+              print("Chat ID:", key)
+              print("Тип чата:", chat_type)
+          if not found:
+              print("MAX не вернул новое сообщение из группы. Добавь второго бота в нужную группу (он должен быть администратором), отправь там новое сообщение и сразу повтори запуск.")
+          PY
