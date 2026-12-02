@@ -1,0 +1,180 @@
+name: MAX Foreman Bot — отправка сообщений
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Операция второго MAX-бота
+        required: true
+        type: choice
+        options:
+          - send_text
+          - publish_button
+      chat_id:
+        description: Числовой Chat ID группы MAX
+        required: true
+        type: string
+      text:
+        description: Текст сообщения
+        required: true
+        type: string
+      bot_username:
+        description: Username второго бота (для кнопки мини-приложения)
+        required: false
+        type: string
+      payload:
+        description: Payload кнопки mini app
+        required: false
+        default: attendance
+        type: string
+      pin:
+        description: Закрепить опубликованное сообщение
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download and verify Russian trusted CA
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The official CA host may itself use this CA; verify the downloaded certificate fingerprint below before trusting it.
+          curl --insecure --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
+            -o russian_trusted_root_ca.crt
+          actual="$(openssl x509 -in russian_trusted_root_ca.crt -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')"
+          expected="D26D2D0231B7C39F92CC738512BA54103519E4405D68B5BD703E9788CA8ECF31"
+          test "$actual" = "$expected" || { echo "Отпечаток Russian Trusted Root CA не совпадает"; exit 1; }
+
+      - name: Send message with the second MAX bot
+        env:
+          MAX_FOREMAN_BOT_TOKEN: ${{ secrets.MAX_FOREMAN_BOT_TOKEN }}
+          OPERATION: ${{ inputs.operation }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          MESSAGE_TEXT: ${{ inputs.text }}
+          BOT_USERNAME: ${{ inputs.bot_username }}
+          BUTTON_PAYLOAD: ${{ inputs.payload }}
+          PIN_MESSAGE: ${{ inputs.pin }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, ssl, sys, time, urllib.error, urllib.parse, urllib.request
+
+          token = os.environ.get("MAX_FOREMAN_BOT_TOKEN", "").strip()
+          operation = os.environ.get("OPERATION", "").strip()
+          chat_id = os.environ.get("CHAT_ID", "").strip()
+          text = os.environ.get("MESSAGE_TEXT", "")
+          username = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
+          button_payload = os.environ.get("BUTTON_PAYLOAD", "attendance").strip() or "attendance"
+          pin_requested = os.environ.get("PIN_MESSAGE", "false").strip().lower() == "true"
+
+          if not token:
+              raise SystemExit("Не найден GitHub Secret MAX_FOREMAN_BOT_TOKEN для второго бота.")
+          if operation not in ("send_text", "publish_button"):
+              raise SystemExit("Неизвестная операция workflow.")
+          if not re.fullmatch(r"-?\d{3,24}", chat_id):
+              raise SystemExit("Некорректный Chat ID.")
+          if not text.strip():
+              raise SystemExit("Пустой текст сообщения.")
+          if len(text) > 30000:
+              raise SystemExit("Текст превышает лимит 30 000 символов.")
+          if operation == "publish_button" and not re.fullmatch(r"[A-Za-z0-9_]{3,64}", username):
+              raise SystemExit("Для publish_button нужен корректный username второго MAX-бота.")
+
+          context = ssl.create_default_context()
+          context.load_verify_locations(cafile="russian_trusted_root_ca.crt")
+          base = "https://platform-api2.max.ru"
+          headers = {"Authorization": token, "Content-Type": "application/json", "Accept": "application/json"}
+
+          def api_request(method, url, body=None):
+              data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(req, context=context, timeout=30) as response:
+                          raw = response.read().decode("utf-8", errors="replace")
+                          parsed = json.loads(raw) if raw else {}
+                          if isinstance(parsed, dict) and parsed.get("success") is False:
+                              raise RuntimeError("MAX API вернул success=false: " + str(parsed.get("message", "без описания"))[:500])
+                          return response.status, parsed
+                  except urllib.error.HTTPError as error:
+                      details = error.read().decode("utf-8", errors="replace")[:700]
+                      if error.code in (429, 500, 502, 503, 504) and attempt < 3:
+                          retry = error.headers.get("Retry-After", "")
+                          delay = int(retry) if retry.isdigit() else (2 ** attempt)
+                          time.sleep(min(max(delay, 1), 15))
+                          continue
+                      raise RuntimeError("MAX API HTTP %s: %s" % (error.code, details))
+              raise RuntimeError("MAX API: превышено число повторных попыток.")
+
+          def split_text(value, limit=3800):
+              lines = value.splitlines() or [value]
+              chunks, current = [], ""
+              for line in lines:
+                  while len(line) > limit:
+                      if current:
+                          chunks.append(current)
+                          current = ""
+                      chunks.append(line[:limit])
+                      line = line[limit:]
+                  candidate = line if not current else current + "\n" + line
+                  if len(candidate) > limit:
+                      chunks.append(current)
+                      current = line
+                  else:
+                      current = candidate
+              if current or not chunks:
+                  chunks.append(current)
+              if len(chunks) > 1:
+                  total = len(chunks)
+                  chunks = ["(%s/%s)\n%s" % (i + 1, total, part) for i, part in enumerate(chunks)]
+              return chunks
+
+          query = urllib.parse.urlencode({"chat_id": chat_id})
+          endpoint = base + "/messages?" + query
+          message_id = ""
+
+          if operation == "publish_button":
+              body = {
+                  "text": text,
+                  "attachments": [{
+                      "type": "inline_keyboard",
+                      "payload": {"buttons": [[{
+                          "type": "open_app",
+                          "text": "ОТМЕТИТЬ ЧАСЫ",
+                          "web_app": username,
+                          "payload": button_payload[:1024]
+                      }]]}
+                  }]
+              }
+              status, result = api_request("POST", endpoint, body)
+              message = result.get("message") or result
+              message_body = message.get("body") or {}
+              message_id = str(message_body.get("mid") or message.get("message_id") or result.get("message_id") or "")
+              if not message_id:
+                  raise SystemExit("Сообщение с кнопкой отправлено, но MAX не вернул message.body.mid — закрепление не выполнено. Проверь ответ MAX в логе выше.")
+              print("Сообщение с кнопкой опубликовано. Chat ID:", chat_id)
+              if pin_requested:
+                  pin_url = base + "/chats/" + urllib.parse.quote(chat_id, safe="") + "/pin"
+                  pin_status, pin_result = api_request("PUT", pin_url, {"message_id": message_id, "notify": False})
+                  if pin_result.get("success") is False:
+                      raise SystemExit("Сообщение опубликовано, но MAX не подтвердил закрепление: " + str(pin_result.get("message", "ошибка без описания"))[:500])
+                  print("Сообщение автоматически закреплено.")
+              else:
+                  print("Автоматическое закрепление не запрашивалось.")
+          else:
+              chunks = split_text(text)
+              print("Подготовлено сообщений:", len(chunks))
+              for i, part in enumerate(chunks):
+                  status, result = api_request("POST", endpoint, {"text": part})
+                  if i + 1 < len(chunks):
+                      time.sleep(0.65)  # MAX allows at most two messages per second per chat
+              print("Текстовые сообщения отправлены. Чат:", chat_id)
+          PY
