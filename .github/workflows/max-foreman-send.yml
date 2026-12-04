@@ -148,7 +148,7 @@ jobs:
                       "type": "inline_keyboard",
                       "payload": {"buttons": [[{
                           "type": "open_app",
-                          "text": "ОТМЕТИТЬ ЧАСЫ",
+                          "text": "Открыть",
                           "web_app": username,
                           "payload": button_payload[:1024]
                       }]]}
